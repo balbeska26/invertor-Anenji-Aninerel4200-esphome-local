@@ -1,7 +1,8 @@
 # aninerel4200.yaml — самодостаточная версия
 # Все !include attach/... заменены на встроенные секции.
 # В secrets.yaml должны быть ключи: wifi_ssid, wifi_password,
-# api_encryption_key, ota_password.
+# api_encryption_key, ota_password, ap_fallback_password,
+# web_server_user, web_server_password.
 
 substitutions:
   name: "aninerel4200"
@@ -9,7 +10,7 @@ substitutions:
   tx_pin: GPIO21
   rx_pin: GPIO20
   device_ip: 192.168.0.114
-  version: "30.12.2026"
+  version: "31.12.2026-r7"
   reboot_timeout: 15min # Автоперезагрузка при потере Wi-Fi на 15 минут
   flash_write_interval: 10min
 
@@ -18,6 +19,22 @@ esphome:
   name: ${name}
   friendly_name: ${friendly_name}
   name_add_mac_suffix: false
+  # Принудительное сохранение накопителей энергии при перезагрузке
+  # (Restart, OTA): страховка — ESPHome и сам синхронизирует prefs
+  # при чистом shutdown, но явный вызов ничего не стоит.
+  on_shutdown:
+    - lambda: global_preferences->sync();
+  on_boot:
+    # Приоритет 600 (по умолчанию): restore_value глобалов к этому моменту
+    # уже поднят из NVS, поэтому инкремент учитывает именно реальный старт.
+    priority: 600
+    then:
+      - lambda: |-
+          id(reboot_counter) = id(reboot_counter) + 1;
+          // Сразу фиксируем в NVS: иначе при падении раньше 10-минутного
+          // flash_write_interval инкремент потеряется — а crash-loop
+          // как раз тот случай, который счётчик должен считать честно.
+          global_preferences->sync();
 
 # --- было: attach/common/esp/esp32_c3_idf.yaml ---
 esp32:
@@ -30,14 +47,25 @@ preferences:
   flash_write_interval: ${flash_write_interval}
 
 # --- было: attach/common/logger/debug_component_error.yaml ---
+# INFO для повседневной работы. Сообщения блокировки (tag modbus_lock)
+# идут на уровне WARN и видны и так: поднимать тег выше глобального
+# уровня нельзя, DEBUG-строки не компилируются при level: INFO.
 logger:
-  level: DEBUG
+  level: INFO
+  # GPIO20/21 — аппаратный UART0, он же шина Modbus к инвертору.
+  # baud_rate: 0 полностью отключает вывод логов в физический UART,
+  # иначе логи на 115200 бод шли бы прямо в линию и ломали опрос.
+  # Логи остаются доступны по сети: ESPHome Dashboard и web-интерфейс.
+  baud_rate: 0
 
 # --- было: attach/common/api.yaml ---
 api:
   encryption:
     key: !secret api_encryption_key
-  reboot_timeout: ${reboot_timeout}
+  # 0s: не перезагружаться, когда нет подключений по API
+  # (HA выключен или обновляется). За реальную потерю связи
+  # с роутером отвечает reboot_timeout в секции wifi ниже.
+  reboot_timeout: 0s
 
 # --- было: attach/common/ota.yaml ---
 ota:
@@ -54,14 +82,44 @@ wifi:
     subnet: 255.255.255.0
   ap:
     ssid: "${name} Fallback"
-    password: "12345678"
+    password: !secret ap_fallback_password
   fast_connect: true
+  # Сторож Wi-Fi: перезагрузка при реальной потере связи с роутером
+  # (перенесён из api:, где он срабатывал при отсутствии клиентов HA).
+  reboot_timeout: ${reboot_timeout}
 
 captive_portal:
 
 # --- было: attach/common/web/web_server3.yaml ---
+# Basic-аутентификация на web-интерфейсе.
+# По умолчанию ESPHome использует basic, а с версии 2027.1 переключится
+# на digest: пароль перестанет передаваться открытым текстом, но
+# клиенты REST API должны будут запрашивать digest (curl --digest),
+# а plain basic-клиенты будут получать отказ.
+# Поэтому тип задан явно: basic сохраняет совместимость с curl -u
+# и скриптами, ходящими в REST API инвертора. Это осознанный компромисс:
+# пароль идет в base64 поверх открытого HTTP, что приемлемо только
+# в доверенной локальной сети. Для перехода на digest замените
+# "type: basic" на "type: digest" и добавьте --digest в curl-скрипты.
 web_server:
   port: 80
+  auth:
+    username: !secret web_server_user
+    password: !secret web_server_password
+    type: basic
+
+# Явный safe mode: 5 неудачных загрузок подряд -> упрощенный режим
+# только с Wi-Fi и OTA (по умолчанию в ESPHome порог 10 попыток).
+safe_mode:
+  num_attempts: 5
+  reboot_timeout: 5min
+
+# === ДИАГНОСТИКА: причина перезагрузки и память ===
+# Аппаратный task watchdog в esp-idf включен по умолчанию — добавлять
+# свой не нужно. Если он сработает (или будет brownout / софт-ребут),
+# причина попадет в сенсор "Reset reason" в HA.
+debug:
+  update_interval: 60s
 
 # --- было: attach/packages/standart.yaml (без time: — он уже задан ниже через sntp) ---
 uart:
@@ -96,6 +154,65 @@ time:
       - ntp0.ntp-servers.net
       - 2.pool.ntp.org
 
+# === СТАТУСЫ И АВАРИИ ДЛЯ АВТОМАТИЗАЦИЙ HA ===
+binary_sensor:
+  # Статус самой ESP32 в HA
+  - platform: status
+    name: "${friendly_name} status"
+    entity_category: diagnostic
+    icon: mdi:chip
+
+  # Живость шины Modbus: инвертор отвечает (порог 60 с)
+  - platform: template
+    name: "Inverter online"
+    id: inverter_online
+    device_class: connectivity
+    entity_category: diagnostic
+    icon: mdi:connection
+    lambda: |-
+      return (id(last_modbus_ok_ms) != 0) && ((millis() - id(last_modbus_ok_ms)) < 60000u);
+
+  # Фактическое состояние Remote switch (адрес 420): питает template-
+  # выключатель remote_switch, чтобы он показывал реальный выход, а не
+  # оптимистичное предположение. Обновляется с опросом smg_settings (60 с),
+  # а сразу после переключения remote_switch — принудительно через 1 с.
+  - platform: modbus_controller
+    modbus_controller_id: smg_settings
+    name: "Remote switch state"
+    id: remote_switch_state
+    address: 420
+    register_type: holding
+    bitmask: 1
+    entity_category: diagnostic
+    icon: mdi:power
+
+  # Согласованы с текстовыми сенсорами Fault / Warning
+  - platform: template
+    name: "Fault active"
+    id: fault_active
+    device_class: problem
+    icon: mdi:alert-circle
+    lambda: |-
+      return !id(fault_text).state.empty();
+
+  - platform: template
+    name: "Warning active"
+    id: warning_active
+    device_class: problem
+    entity_category: diagnostic
+    icon: mdi:alert
+    lambda: |-
+      return !id(warning_text).state.empty();
+
+  # Наглядная индикация разблокировки настроек
+  - platform: template
+    name: "Service mode active"
+    id: service_mode_active
+    entity_category: diagnostic
+    icon: mdi:lock-open-variant
+    lambda: |-
+      return id(service_mode_unlock).state;
+
 globals:
   - id: pv_energy_total
     type: float
@@ -113,6 +230,18 @@ globals:
     type: float
     restore_value: true
     initial_value: "0.0"
+  - id: grid_export_energy_today
+    type: float
+    restore_value: true
+    initial_value: "0.0"
+  - id: battery_charge_energy_today
+    type: float
+    restore_value: true
+    initial_value: "0.0"
+  - id: battery_discharge_energy_today
+    type: float
+    restore_value: true
+    initial_value: "0.0"
   - id: energy_day
     type: int
     restore_value: true
@@ -120,6 +249,17 @@ globals:
   - id: last_calc_ms
     type: uint32_t
     restore_value: false
+    initial_value: "0"
+  # Метка последнего успешного ответа инвертора по Modbus
+  - id: last_modbus_ok_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  # Счётчик перезагрузок: сохраняется в NVS. Ловит "тихие" ребуты
+  # раз в неделю, которых не видно ни в Reset reason, ни в uptime.
+  - id: reboot_counter
+    type: uint32_t
+    restore_value: true
     initial_value: "0"
 
 # Скрипт автоотключения режима обслуживания (сбрасывает таймер при повторном нажатии)
@@ -154,11 +294,31 @@ interval:
               id(pv_energy_today) = 0.0f;
               id(grid_import_energy_today) = 0.0f;
               id(load_energy_today) = 0.0f;
+              id(grid_export_energy_today) = 0.0f;
+              id(battery_charge_energy_today) = 0.0f;
+              id(battery_discharge_energy_today) = 0.0f;
+              // Немедленная запись обнуления суток в NVS: иначе при повторном
+              // моргании света в течение flash_write_interval из флеша
+              // поднимутся вчерашние значения (обесточили вечером —
+              // включили утром — моргнуло ещё раз).
+              global_preferences->sync();
             }
             id(energy_day) = today;
           }
 
-          // 1. PV ENERGY (ограничение 6500 Вт для отсечения сбоев UART)
+          // При отвале UART интегратор не должен накручивать энергию
+          // по последним "залипшим" значениям: пропускаем такт целиком.
+          bool modbus_fresh = (id(last_modbus_ok_ms) != 0)
+                              && ((millis() - id(last_modbus_ok_ms)) < 30000u);
+          if (!modbus_fresh) return;
+
+          // Не начисляем энергию, пока время не синхронизировано по SNTP:
+          // после перезагрузки ватт-часы ушли бы без даты (и могли
+          // попасть во вчерашний день, до срабатывания сброса "сегодня").
+          if (!id(sntp_time).now().is_valid()) return;
+
+          // 1. PV ENERGY (ограничение 6500 Вт для отсечения сбоев UART;
+          //    PV-массив может быть больше номинала, порог оставлен выше)
           float pv_power = id(smg0_pv_average_power).state;
           if (!isnan(pv_power) && pv_power >= 0.0f && pv_power <= 6500.0f) {
             float pv_kwh = (pv_power * dt_hours) / 1000.0f;
@@ -166,19 +326,53 @@ interval:
             id(pv_energy_total) += pv_kwh;
           }
 
-          // 2. GRID IMPORT ENERGY
+          // 2. GRID IMPORT ENERGY (порог сужен под модель 4.2 кВт)
           float grid_power = id(average_mains_power).state;
-          if (!isnan(grid_power) && grid_power > 0.0f && grid_power <= 10000.0f) {
+          if (!isnan(grid_power) && grid_power > 0.0f && grid_power <= 6000.0f) {
             id(grid_import_energy_today) += (grid_power * dt_hours) / 1000.0f;
           }
 
-          // 3. TOTAL CONSUMPTION TODAY (синхронно с остальными)
+          // 3. GRID EXPORT ENERGY (отдача в сеть: отрицательная мощность сети)
+          if (!isnan(grid_power) && grid_power < 0.0f && grid_power >= -6000.0f) {
+            id(grid_export_energy_today) += (-grid_power * dt_hours) / 1000.0f;
+          }
+
+          // 4. TOTAL CONSUMPTION TODAY (синхронно с остальными, порог под 4.2 кВт)
           float load_power = id(output_active_power).state;
-          if (!isnan(load_power) && load_power >= 0.0f && load_power <= 10000.0f) {
+          if (!isnan(load_power) && load_power >= 0.0f && load_power <= 6000.0f) {
             id(load_energy_today) += (load_power * dt_hours) / 1000.0f;
           }
 
+          // 5. BATTERY CHARGE / DISCHARGE ENERGY
+          float bat_charge = id(smg0_charging_power).state;
+          if (!isnan(bat_charge) && bat_charge > 0.0f && bat_charge <= 6000.0f) {
+            id(battery_charge_energy_today) += (bat_charge * dt_hours) / 1000.0f;
+          }
+          float bat_discharge = id(smg0_discharging_power).state;
+          if (!isnan(bat_discharge) && bat_discharge > 0.0f && bat_discharge <= 6000.0f) {
+            id(battery_discharge_energy_today) += (bat_discharge * dt_hours) / 1000.0f;
+          }
+
 sensor:
+  # Температура кристалла ESP32-C3 (нативно поддерживается в esp-idf).
+  # Контроль нагрева корпуса, стоящего рядом с инвертором.
+  - platform: internal_temperature
+    name: "${friendly_name} chip temperature"
+    entity_category: diagnostic
+    disabled_by_default: true
+    update_interval: 60s
+
+  # Свободная куча и ее минимум с момента старта (min_free — только
+  # ESP32): главный индикатор утечек при работе web_server + api.
+  - platform: debug
+    free:
+      name: "${friendly_name} Free heap"
+      entity_category: diagnostic
+      disabled_by_default: true
+    min_free:
+      name: "${friendly_name} Min free heap"
+      entity_category: diagnostic
+      disabled_by_default: true
   # --- ИЗ ПАКЕТА attach/packages/standart.yaml ---
   - platform: wifi_signal
     name: "${friendly_name} RSSI"
@@ -187,6 +381,30 @@ sensor:
   - platform: uptime
     name: "${friendly_name} Uptime"
     entity_category: diagnostic
+
+  # Счётчик перезагрузок с момента первой прошивки r7.
+  # В истории HA сразу видно: живёт стабильно или ребутается.
+  - platform: template
+    name: "${friendly_name} Reboot count"
+    icon: mdi:restart
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      return (float) id(reboot_counter);
+
+  # Секунды тишины Modbus: растёт между успешными ответами инвертора.
+  # NAN до первого успешного ответа. График ловит деградацию связи
+  # (intermittent-обрывы) раньше, чем сработает сторож Inverter online.
+  - platform: template
+    name: "${friendly_name} Modbus silence"
+    unit_of_measurement: s
+    icon: mdi:timer-pause
+    entity_category: diagnostic
+    update_interval: 5s
+    lambda: |-
+      if (id(last_modbus_ok_ms) == 0) return NAN;
+      return (float) ((millis() - id(last_modbus_ok_ms)) / 1000);
   # --- СЧЕТЧИКИ ЭНЕРГИИ ДЛЯ ПАНЕЛИ ЭНЕРГИЯ HA ---
   - platform: template
     name: "PV energy today"
@@ -230,6 +448,39 @@ sensor:
     state_class: total_increasing
     accuracy_decimals: 2
     lambda: "return id(load_energy_today);"
+    update_interval: 30s
+
+  - platform: template
+    id: grid_export_energy_today_sensor
+    name: "Grid export energy today"
+    icon: mdi:transmission-tower-export
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 3
+    lambda: "return id(grid_export_energy_today);"
+    update_interval: 30s
+
+  - platform: template
+    id: battery_charge_energy_today_sensor
+    name: "Battery charge energy today"
+    icon: mdi:battery-charging
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 2
+    lambda: "return id(battery_charge_energy_today);"
+    update_interval: 30s
+
+  - platform: template
+    id: battery_discharge_energy_today_sensor
+    name: "Battery discharge energy today"
+    icon: mdi:battery-arrow-down
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 2
+    lambda: "return id(battery_discharge_energy_today);"
     update_interval: 30s
 
   # --- POWER FLOW SENSORS (для карточки EyeBond) ---
@@ -302,6 +553,14 @@ sensor:
     icon: mdi:lightning-bolt-circle
     accuracy_decimals: 0
     update_interval: 10s
+    filters:
+      # Медиана из 3 отсчетов гасит ложные пики собственного потребления
+      # (300-500 Вт) при резком включении нагрузки: регистры мощности
+      # обновляются с разной задержкой АЦП инвертора. Лаг один такт (10 с)
+      # не влияет на интегратор — тот считает по исходным состояниям.
+      - median:
+          window_size: 3
+          send_every: 1
     lambda: |-
       float pv     = id(smg0_pv_average_power).state;
       float grid   = id(average_mains_power).state;
@@ -346,6 +605,7 @@ sensor:
     value_type: U_DWORD
     accuracy_decimals: 0
     icon: mdi:alert-circle
+    disabled_by_default: true
 
   - platform: modbus_controller
     modbus_controller_id: smg0
@@ -355,6 +615,7 @@ sensor:
     value_type: U_DWORD
     accuracy_decimals: 0
     icon: mdi:alert-circle
+    disabled_by_default: true
 
   - platform: modbus_controller
     modbus_controller_id: smg0
@@ -402,6 +663,9 @@ sensor:
     device_class: power
     state_class: measurement
     accuracy_decimals: 0
+    on_value:
+      - lambda: |-
+          id(last_modbus_ok_ms) = millis();
 
   - platform: modbus_controller
     modbus_controller_id: smg0
@@ -674,6 +938,9 @@ sensor:
     device_class: battery
     state_class: measurement
     accuracy_decimals: 0
+    on_value:
+      - lambda: |-
+          id(last_modbus_ok_ms) = millis();
 
   - platform: modbus_controller
     modbus_controller_id: smg0
@@ -701,16 +968,6 @@ sensor:
     filters:
       - multiply: 0.1
 
-  - platform: modbus_controller
-    modbus_controller_id: smg0
-    name: "Rated power"
-    address: 643
-    register_type: holding
-    value_type: U_WORD
-    unit_of_measurement: "W"
-    device_class: power
-    accuracy_decimals: 0
-
   # Спорный регистр 344 переведен в режим ТОЛЬКО ЧТЕНИЕ для безопасности
   - platform: modbus_controller
     modbus_controller_id: smg_settings
@@ -721,6 +978,21 @@ sensor:
     entity_category: diagnostic
     accuracy_decimals: 0
     icon: mdi:eye
+    disabled_by_default: true
+
+  # Номинальная мощность — константа инвертора: опрашивается раз в 60 c
+  # контроллером настроек, чтобы не нагружать телеметрический smg0.
+  - platform: modbus_controller
+    modbus_controller_id: smg_settings
+    name: "Rated power"
+    address: 643
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "W"
+    device_class: power
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    disabled_by_default: true
 
   # === РАЗДЕЛЬНЫЕ ИЗМЕРЕНИЯ OP1 / OP2 ===
   - platform: modbus_controller
@@ -1026,14 +1298,48 @@ switch:
     bitmask: 1
     icon: mdi:toggle-switch
 
-  - platform: modbus_controller
-    modbus_controller_id: smg_settings
+  # Remote switch (адрес 420) физически обесточивает выход 220 В инвертора.
+  # Обычный modbus switch защитить нельзя: его write_lambda существует, но
+  # умеет только переписывать отправляемое значение, а не отменять запись.
+  # Поэтому здесь template-выключатель с гейтом по Service Mode, а
+  # фактическое состояние выхода читает binary_sensor remote_switch_state.
+  - platform: template
     name: "Remote switch"
-    use_write_multiple: true
-    address: 420
-    register_type: holding
-    bitmask: 1
-    icon: mdi:toggle-switch
+    id: remote_switch
+    icon: mdi:power
+    entity_category: config
+    optimistic: false
+    lambda: "return id(remote_switch_state).state;"
+    turn_on_action:
+      - if:
+          condition:
+            switch.is_on: service_mode_unlock
+          then:
+            - lambda: |-
+                auto cmd = esphome::modbus_controller::ModbusCommandItem::create_write_multiple_command(id(smg_settings), 420, 1, {1});
+                id(smg_settings)->queue_command(cmd);
+            - delay: 1s
+            - component.update: remote_switch_state
+          else:
+            - logger.log:
+                level: WARN
+                tag: "modbus_lock"
+                format: "Blocked Remote switch ON: Service Mode is OFF"
+    turn_off_action:
+      - if:
+          condition:
+            switch.is_on: service_mode_unlock
+          then:
+            - lambda: |-
+                auto cmd = esphome::modbus_controller::ModbusCommandItem::create_write_multiple_command(id(smg_settings), 420, 1, {0});
+                id(smg_settings)->queue_command(cmd);
+            - delay: 1s
+            - component.update: remote_switch_state
+          else:
+            - logger.log:
+                level: WARN
+                tag: "modbus_lock"
+                format: "Blocked Remote switch OFF: Service Mode is OFF"
 
   - platform: modbus_controller
     modbus_controller_id: smg_settings
@@ -1054,9 +1360,18 @@ switch:
     icon: mdi:battery-sync
 
 text_sensor:
+  # Причина последней перезагрузки: питание, OTA, watchdog, brownout...
+  # Переживает софт-ребут, поэтому называет "убийцу" прошлой сессии.
+  - platform: debug
+    reset_reason:
+      name: "${friendly_name} Reset reason"
+      entity_category: diagnostic
+      disabled_by_default: true
+
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Fault"
+    id: fault_text
     address: 100
     register_type: holding
     response_size: 4
@@ -1109,6 +1424,7 @@ text_sensor:
   - platform: modbus_controller
     modbus_controller_id: smg0
     name: "Warning"
+    id: warning_text
     address: 108
     register_type: holding
     response_size: 4
@@ -1185,6 +1501,7 @@ number:
     restore_value: true
     optimistic: true
     entity_category: config
+    disabled_by_default: true
     set_action:
       - lambda: |-
           id(smg0).set_update_interval((uint32_t)(x * 1000));
@@ -1202,6 +1519,7 @@ number:
     restore_value: true
     optimistic: true
     entity_category: config
+    disabled_by_default: true
     set_action:
       - lambda: |-
           id(smg_settings).set_update_interval((uint32_t)(x * 1000));
@@ -1497,6 +1815,14 @@ number:
     unit_of_measurement: "%"
     entity_category: config
     icon: mdi:battery-alert
+    id: soc_back_to_utility
+    write_lambda: |-
+      float cur_b2b = id(soc_back_to_battery).state;
+      if (!isnan(cur_b2b) && cur_b2b > 0.0f && x > cur_b2b) {
+        ESP_LOGW("modbus_lock", "Rejected SOC back to utility %.0f > back to battery %.0f", x, cur_b2b);
+        return NAN;
+      }
+      return x;
 
   - platform: modbus_controller
     modbus_controller_id: smg_settings
@@ -1511,6 +1837,14 @@ number:
     unit_of_measurement: "%"
     entity_category: config
     icon: mdi:battery-high
+    id: soc_back_to_battery
+    write_lambda: |-
+      float cur_b2u = id(soc_back_to_utility).state;
+      if (!isnan(cur_b2u) && cur_b2u > 0.0f && x < cur_b2u) {
+        ESP_LOGW("modbus_lock", "Rejected SOC back to battery %.0f < back to utility %.0f", x, cur_b2u);
+        return NAN;
+      }
+      return x;
 
   - platform: modbus_controller
     modbus_controller_id: smg_settings
@@ -1601,14 +1935,30 @@ button:
   - platform: restart
     name: "${friendly_name} Restart"
 
+  # Кнопка входа в safe mode до прошивки сомнительной версии:
+  # safe mode поднимет Wi-Fi с fallback-настройками и будет ждать OTA.
+  - platform: safe_mode
+    name: "${friendly_name} Safe mode boot"
+
   - platform: template
     name: "Exit fault state"
     icon: mdi:restore
     on_press:
       then:
-        - lambda: |-
-            auto cmd = esphome::modbus_controller::ModbusCommandItem::create_write_multiple_command(id(smg0), 426, 1, {1});
-            id(smg0)->queue_command(cmd);
+        # Гейт по Service Mode: запись в 426 доступна только после
+        # осознанной разблокировки настроек.
+        - if:
+            condition:
+              switch.is_on: service_mode_unlock
+            then:
+              - lambda: |-
+                  auto cmd = esphome::modbus_controller::ModbusCommandItem::create_write_multiple_command(id(smg0), 426, 1, {1});
+                  id(smg0)->queue_command(cmd);
+            else:
+              - logger.log:
+                  level: WARN
+                  tag: "modbus_lock"
+                  format: "Blocked Exit fault state: Service Mode is OFF"
 
   - platform: template
     name: "Set PV total energy"
@@ -1624,3 +1974,14 @@ button:
           } else {
             ESP_LOGW("pv_energy", "PV total energy correction ignored: invalid value %.2f", value);
           }
+
+  # Сброс счётчика перезагрузок (например, после планового обслуживания).
+  - platform: template
+    name: "Reset reboot counter"
+    icon: mdi:restart-minus
+    entity_category: config
+    on_press:
+      - lambda: |-
+          id(reboot_counter) = 0;
+          global_preferences->sync();
+          ESP_LOGI("reboot_counter", "Reboot counter reset to 0");

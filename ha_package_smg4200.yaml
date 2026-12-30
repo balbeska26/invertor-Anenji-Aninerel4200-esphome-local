@@ -1,0 +1,185 @@
+# =====================================================================
+# Пакет Home Assistant для инвертора Aninerel/SMG II 4200
+# Устройство: ESPHome aninerel4200 (прошивка 31.12.2026-r6 и новее)
+#
+# Установка:
+#   Вариант А (папка пакетов):
+#     configuration.yaml:
+#       homeassistant:
+#         packages: !include_dir_named packages
+#     файл положить в config/packages/ha_package_smg4200.yaml
+#   Вариант Б (одиночный пакет):
+#     homeassistant:
+#       packages:
+#         smg4200: !include packages/ha_package_smg4200.yaml
+#
+# ВАЖНО: entity_id в этом пакете построены из имён сенсоров прошивки
+# по умолчанию (sensor.pv_energy_today и т. д.). Если вы переименовали
+# сущности в HA — поправьте id ниже.
+# =====================================================================
+
+# ---------------------------------------------------------------------
+# Пороговое значение SOC для уведомления "батарея разряжена".
+# По умолчанию 30% — при необходимости крутится из HA.
+# ---------------------------------------------------------------------
+input_number:
+  battery_low_soc_threshold:
+    name: "Battery low SOC threshold"
+    min: 5
+    max: 50
+    step: 1
+    unit_of_measurement: "%"
+    icon: mdi:battery-low
+    mode: box
+    initial: 30
+
+# ---------------------------------------------------------------------
+# Накопители энергии за месяц и год для всех шести счётчиков.
+# Источник — суточные счётчики прошивки (state_class: total_increasing).
+# utility_meter ведет данные в HA: ничего не пишется во флеш ESP32.
+# ---------------------------------------------------------------------
+utility_meter:
+  pv_energy_month:
+    source: sensor.pv_energy_today
+    cycle: monthly
+    name: "PV energy month"
+  pv_energy_year:
+    source: sensor.pv_energy_today
+    cycle: yearly
+    name: "PV energy year"
+  grid_import_energy_month:
+    source: sensor.grid_import_energy_today
+    cycle: monthly
+    name: "Grid import energy month"
+  grid_import_energy_year:
+    source: sensor.grid_import_energy_today
+    cycle: yearly
+    name: "Grid import energy year"
+  grid_export_energy_month:
+    source: sensor.grid_export_energy_today
+    cycle: monthly
+    name: "Grid export energy month"
+  grid_export_energy_year:
+    source: sensor.grid_export_energy_today
+    cycle: yearly
+    name: "Grid export energy year"
+  load_energy_month:
+    source: sensor.inverter_total_consumption_today
+    cycle: monthly
+    name: "Load energy month"
+  load_energy_year:
+    source: sensor.inverter_total_consumption_today
+    cycle: yearly
+    name: "Load energy year"
+  battery_charge_energy_month:
+    source: sensor.battery_charge_energy_today
+    cycle: monthly
+    name: "Battery charge energy month"
+  battery_charge_energy_year:
+    source: sensor.battery_charge_energy_today
+    cycle: yearly
+    name: "Battery charge energy year"
+  battery_discharge_energy_month:
+    source: sensor.battery_discharge_energy_today
+    cycle: monthly
+    name: "Battery discharge energy month"
+  battery_discharge_energy_year:
+    source: sensor.battery_discharge_energy_today
+    cycle: yearly
+    name: "Battery discharge energy year"
+
+# ---------------------------------------------------------------------
+# Автоматизации уведомлений.
+# Сервис notify.notify — заглушка: замените на свой канал
+# (notify.mobile_app_<телефон>, Telegram-интеграция и т. п.).
+# ---------------------------------------------------------------------
+automation:
+  - id: smg4200_fault_alert
+    alias: "SMG4200: активна авария инвертора"
+    mode: single
+    trigger:
+      - platform: state
+        entity_id: binary_sensor.fault_active
+        to: "on"
+    action:
+      - service: persistent_notification.create
+        data:
+          title: "Инвертор: АВАРИЯ"
+          message: >-
+            Аварийное состояние инвертора.
+            Код: {{ states('sensor.fault') }}.
+            Сброс возможен только после устранения причины:
+            Service Mode -> кнопка Exit fault state.
+      - service: notify.notify
+        data:
+          title: "Инвертор: АВАРИЯ"
+          message: >-
+            Аварийное состояние инвертора. Код: {{ states('sensor.fault') }}.
+
+  - id: smg4200_warning_alert
+    alias: "SMG4200: предупреждение инвертора"
+    mode: single
+    trigger:
+      - platform: state
+        entity_id: binary_sensor.warning_active
+        to: "on"
+    action:
+      - service: persistent_notification.create
+        data:
+          title: "Инвертор: предупреждение"
+          message: >-
+            Предупреждение инвертора. Код: {{ states('sensor.warning') }}.
+
+  - id: smg4200_inverter_offline
+    alias: "SMG4200: пропала связь с инвертором"
+    mode: single
+    trigger:
+      - platform: state
+        entity_id: binary_sensor.inverter_online
+        to: "off"
+        for: "00:02:00"
+    action:
+      - service: persistent_notification.create
+        data:
+          title: "Инвертор: нет связи"
+          message: >-
+            Modbus-шина молчит более 2 минут. Телеметрия заморожена,
+            счётчики энергии не начисляются (защита интегратора).
+            Проверьте кабель RS485/UART и питание инвертора.
+
+  - id: smg4200_battery_low
+    alias: "SMG4200: низкий заряд батареи"
+    mode: single
+    trigger:
+      - platform: numeric_state
+        entity_id: sensor.battery_state_of_charge
+        below: input_number.battery_low_soc_threshold
+    condition:
+      - condition: state
+        entity_id: binary_sensor.inverter_online
+        state: "on"
+    action:
+      - service: notify.notify
+        data:
+          title: "Инвертор: батарея разряжена"
+          message: >-
+            SOC = {{ states('sensor.battery_state_of_charge') }}% —
+            ниже порога {{ states('input_number.battery_low_soc_threshold') }}%.
+            Инвертор перейдет на сеть согласно SOC point back to utility.
+
+  - id: smg4200_service_mode_left_on
+    alias: "SMG4200: Service Mode не выключен"
+    mode: single
+    trigger:
+      - platform: state
+        entity_id: binary_sensor.service_mode_active
+        to: "on"
+        for: "00:30:00"
+    action:
+      - service: notify.notify
+        data:
+          title: "Инвертор: Service Mode активен"
+          message: >-
+            Режим разблокировки настроек активен более 30 минут.
+            Автотаймер прошивки должен был его выключить через 5 минут —
+            проверьте, не редактируется ли кто-то в настройках прямо сейчас.
