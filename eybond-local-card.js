@@ -562,7 +562,10 @@ function W(n) {
 function ze(n) {
   return Object.values(n.devices || {}).filter(
     (t) => t.identifiers?.some(
-      (e) => Array.isArray(e) && e[0] === "eybond_local"
+      (e) => {
+        const s = Array.isArray(e) ? String(e[0] || "") : String(e || "");
+        return s === "eybond_local" || s.startsWith("esphome_");
+      }
     )
   ).map((t) => t.id);
 }
@@ -592,67 +595,65 @@ function Ct(n) {
   );
   return r.length === 1 || r.length > 1 && r[0][1] > r[1][1] ? r[0][0] : "";
 }
-const jt = {
-  battery_power: ["battery_power", "battery_average_power"],
-  load_energy_today: ["estimated_load_energy_daily", "estimated_load_energy_today"],
+const jt = {}, ct = {
+  pv_power: ["pv_average_power", "pv_power"],
+  pv_voltage: ["pv_average_voltage", "pv_voltage"],
+  pv_current: ["pv_average_current", "pv_current"],
+  pv_charging_power: ["pv_charging_average_power", "pv_charging_power"],
+  inverter_charging_power: ["inverter_charging_average_power", "inverter_charging_power"],
+  pv_energy_today: ["pv_energy_today", "estimated_pv_energy_daily"],
+  pv_energy_total: ["pv_energy_total", "estimated_pv_energy_total"],
+  output_power: ["output_active_power", "output_power"],
+  output_voltage: ["output_effective_voltage"],
+  load_percent: ["load_percentage", "load_percent"],
+  load_energy_today: [
+    "inverter_total_consumption_today",
+    "load_energy_today",
+    "estimated_load_energy_daily",
+    "estimated_load_energy_today"
+  ],
+  pv_to_home_power: ["pv_to_home_power"],
+  pv_to_battery_power: ["pv_to_battery_power"],
+  pv_to_grid_power: ["pv_to_grid_power"],
+  battery_to_home_power: ["battery_to_home_power"],
+  grid_to_home_power: ["grid_to_home_power"],
+  grid_to_battery_power: ["grid_to_battery_power"],
   pv_to_home_today: [
+    "pv_to_home_energy_today",
     "estimated_pv_to_home_energy_daily",
     "estimated_pv_to_home_energy_today"
   ],
   battery_to_home_today: [
+    "battery_to_home_energy_today",
     "estimated_battery_to_home_energy_daily",
     "estimated_battery_to_home_energy_today"
   ],
   grid_to_home_today: [
+    "grid_to_home_energy_today",
     "estimated_grid_to_home_energy_daily",
     "estimated_grid_to_home_energy_today"
   ],
+  battery_percent: ["battery_state_of_charge", "battery_percent", "battery_soc"],
+  battery_voltage: ["battery_average_voltage", "battery_voltage"],
+  battery_power: ["battery_average_power", "battery_power"],
   battery_charge_energy_today: [
+    "battery_charge_energy_today",
     "estimated_battery_charge_energy_daily",
     "estimated_battery_charge_energy_today"
   ],
   battery_discharge_energy_today: [
+    "battery_discharge_energy_today",
     "estimated_battery_discharge_energy_daily",
     "estimated_battery_discharge_energy_today"
   ],
+  grid_power: ["average_mains_power", "grid_power"],
+  grid_voltage: ["ac_voltage", "grid_voltage"],
+  grid_frequency: ["ac_frequency", "grid_frequency"],
+  grid_import_energy_today: ["grid_import_energy_today", "estimated_grid_import_energy_daily"],
+  grid_export_energy_today: ["grid_export_energy_today", "estimated_grid_export_energy_daily"],
+  operating_mode: ["operation_mode", "operating_mode"],
   power_flow_summary: ["power_flow_summary", "power_flow"]
-}, ct = {
-  pv_power: "pv_power",
-  pv_voltage: "pv_voltage",
-  pv_current: "pv_current",
-  pv_charging_power: "pv_charging_power",
-  inverter_charging_power: "inverter_charging_power",
-  pv_energy_today: "estimated_pv_energy_daily",
-  pv_energy_total: "pv_energy_total",
-  output_power: "output_power",
-  output_voltage: "output_voltage",
-  load_percent: "load_percent",
-  load_energy_today: "estimated_load_energy_daily",
-  pv_to_home_power: "pv_to_home_power",
-  pv_to_battery_power: "pv_to_battery_power",
-  pv_to_grid_power: "pv_to_grid_power",
-  battery_to_home_power: "battery_to_home_power",
-  grid_to_home_power: "grid_to_home_power",
-  grid_to_battery_power: "grid_to_battery_power",
-  pv_to_home_today: "estimated_pv_to_home_energy_daily",
-  battery_to_home_today: "estimated_battery_to_home_energy_daily",
-  grid_to_home_today: "estimated_grid_to_home_energy_daily",
-  battery_percent: "battery_percent",
-  battery_voltage: "battery_voltage",
-  battery_power: "battery_power",
-  battery_charge_energy_today: "estimated_battery_charge_energy_daily",
-  battery_discharge_energy_today: "estimated_battery_discharge_energy_daily",
-  grid_power: "grid_power",
-  grid_voltage: "grid_voltage",
-  grid_frequency: "grid_frequency",
-  grid_import_energy_today: "estimated_grid_import_energy_daily",
-  grid_export_energy_today: "estimated_grid_export_energy_daily",
-  operating_mode: "operating_mode",
-  power_flow_summary: "power_flow_summary"
-}, me = /* @__PURE__ */ new Set([
-  ...Object.values(ct),
-  ...Object.values(jt).flat()
-]);
+}, me = /* @__PURE__ */ new Set(Object.values(ct).flat());
 function qe(n, t) {
   const e = n.filter(
     (r) => r.device_id === t && !r.disabled_by && !r.hidden_by
@@ -661,7 +662,7 @@ function qe(n, t) {
     const i = jt[r] ?? [ct[r]];
     let s = null;
     for (const a of i) {
-      const l = e.find((c) => c.unique_id.endsWith(`_${a}`));
+      const l = e.find((c) => typeof c.unique_id === "string" && c.unique_id.endsWith(`_${a}`));
       if (l) {
         s = l.entity_id;
         break;
@@ -3235,7 +3236,7 @@ class qt extends Y {
       {
         name: "device",
         required: !0,
-        selector: { device: { integration: "eybond_local" } }
+        selector: { device: { integration: "esphome" } }
       },
       {
         name: "name",
@@ -3632,7 +3633,7 @@ class bt extends Y {
     `;
   }
   _readDirectFlows(t) {
-    return {
+    const e = {
       pvToHome: S(this.hass, t.pv_to_home_power),
       pvToBattery: S(this.hass, t.pv_to_battery_power),
       pvToGrid: S(this.hass, t.pv_to_grid_power),
@@ -3640,6 +3641,12 @@ class bt extends Y {
       gridToHome: S(this.hass, t.grid_to_home_power),
       gridToBattery: S(this.hass, t.grid_to_battery_power)
     };
+    const s = S(this.hass, t.battery_power), o = S(this.hass, t.output_power);
+    if (e.pvToBattery === null && e.gridToBattery !== null && s !== null)
+      e.pvToBattery = Math.max(0, Math.max(0, s) - e.gridToBattery);
+    if (e.batteryToHome === null && e.pvToHome !== null && e.gridToHome !== null && o !== null)
+      e.batteryToHome = Math.max(0, Math.max(0, o) - e.pvToHome - e.gridToHome);
+    return e;
   }
   _homeSharesFromFlows(t) {
     const e = t.pvToHome + t.batteryToHome + t.gridToHome;
